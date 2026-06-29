@@ -259,7 +259,7 @@ def convert_dcp_to_hf(
 
     # Reload and save because DCP exports wrap weights under {"model": ...} in dtensor v1
     # while others save a flat state_dict already in dtensor v2.``
-    state_dict = torch.load(weights_path)
+    state_dict = torch.load(weights_path, weights_only=False)
     if set(state_dict.keys()) == {"model"}:
         torch.save(state_dict["model"], weights_path)
 

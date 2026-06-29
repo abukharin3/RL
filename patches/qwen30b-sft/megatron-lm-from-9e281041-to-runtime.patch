@@ -1,0 +1,60 @@
+diff --git a/megatron/core/distributed/finalize_model_grads.py b/megatron/core/distributed/finalize_model_grads.py
+index ca6bdd354..3a405cfad 100644
+--- a/megatron/core/distributed/finalize_model_grads.py
++++ b/megatron/core/distributed/finalize_model_grads.py
+@@ -440,6 +440,13 @@ def finalize_model_grads(
+         pos_emb_group = parallel_state.get_position_embedding_group(check_initialized=False)
+         dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+ 
++    # Release PyTorch's allocator cache so NCCL's cudaMalloc calls can
++    # succeed when initializing communicator workspaces for the first time.
++    # Without this, cached-but-freed activation pages remain invisible to
++    # NCCL (which bypasses PyTorch's pool) and cause OOM on the first
++    # collective in a new communicator group (e.g. the PP-group broadcast).
++    torch.cuda.empty_cache()
++
+     # All-reduce / reduce-scatter across DP replicas.
+     if config.timers is not None:
+         config.timers('all-grads-sync', log_level=1).start(barrier=config.barrier_with_L1_time)
+diff --git a/megatron/core/model_parallel_config.py b/megatron/core/model_parallel_config.py
+index d5cd5397d..631c00f07 100644
+--- a/megatron/core/model_parallel_config.py
++++ b/megatron/core/model_parallel_config.py
+@@ -121,6 +121,11 @@ class ModelParallelConfig:
+        None, no function is called on the loss.
+     """
+ 
++    moe_grad_scale_func: Optional[Callable] = None
++    """If using loss scaling for MoE auxiliary losses, this function should return the
++       scale tensor for MoE aux loss. If None, falls back to grad_scale_func.
++    """
++
+     no_sync_func: Optional[Callable] = None
+     """Function that creates a context that suppresses asynchronous data-parallel communication. If
+        the model is an instance of core.distributed.DistributedDataParallel, the default is to use
+diff --git a/megatron/core/pipeline_parallel/schedules.py b/megatron/core/pipeline_parallel/schedules.py
+index 24ec25e51..ac7afe155 100644
+--- a/megatron/core/pipeline_parallel/schedules.py
++++ b/megatron/core/pipeline_parallel/schedules.py
+@@ -283,12 +283,15 @@ def forward_step_calc_loss(
+     # Since we use a trick to do backward on the auxiliary loss, we need to set the scale
+     # explicitly.
+     if hasattr(config, 'num_moe_experts') and config.num_moe_experts is not None:
+-        # Calculate the loss scale based on the grad_scale_func if available, else default to 1.
+-        loss_scale = (
+-            config.grad_scale_func(torch.ones(1, device=output_tensor.device))
+-            if config.grad_scale_func is not None
+-            else torch.ones(1, device=output_tensor.device)
+-        )
++        # Calculate the loss scale based on moe_grad_scale_func (preferred),
++        # grad_scale_func (fallback), or default to 1.
++        moe_grad_scale_func = getattr(config, 'moe_grad_scale_func', None)
++        if moe_grad_scale_func is not None:
++            loss_scale = moe_grad_scale_func()
++        elif config.grad_scale_func is not None:
++            loss_scale = config.grad_scale_func(torch.ones(1, device=output_tensor.device))
++        else:
++            loss_scale = torch.ones(1, device=output_tensor.device)
+         # Set the loss scale
+         if config.calculate_per_token_loss:
+             MoEAuxLossAutoScaler.set_loss_scale(loss_scale)

@@ -308,7 +308,7 @@ def process_microbatch(
                 attention_mask = None
         else:
             input_ids_cp_sharded = input_ids
-            attention_mask, _, position_ids = get_ltor_masks_and_position_ids(
+            _, _, position_ids = get_ltor_masks_and_position_ids(
                 data=input_ids,
                 eod_token=0,  # used for loss_mask, which we don't use
                 pad_token=0,  # used for loss_mask, which we don't use
@@ -317,6 +317,11 @@ def process_microbatch(
                 eod_mask_loss=False,
                 pad_mask_loss=False,
             )
+            # Use None for attention_mask: TE FlashAttention with attn_mask_type=causal
+            # handles causal masking implicitly. The explicit [1,1,S,S] bool mask at
+            # seq_len=65536 is 4.3 GB and is stored per in-flight microbatch in the
+            # activation checkpoint args (up to PP copies). Passing None saves ~17 GB.
+            attention_mask = None
     return ProcessedInputs(
         input_ids=input_ids,
         input_ids_cp_sharded=input_ids_cp_sharded,
